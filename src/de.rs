@@ -328,7 +328,6 @@ where
     headers: Option<Vec<String>>,
     rows: Rows<'cell, T>,
     current_pos: (u32, u32),
-    end_pos: (u32, u32),
     _priv: PhantomData<D>,
 }
 
@@ -344,7 +343,6 @@ where
         let mut rows = range.rows();
 
         let mut current_pos = range.start().unwrap_or((0, 0));
-        let end_pos = range.end().unwrap_or((0, 0));
 
         let (column_indexes, headers) = match builder.headers {
             Headers::None => ((0..range.width()).collect(), None),
@@ -389,7 +387,6 @@ where
             headers,
             rows,
             current_pos,
-            end_pos,
             _priv: PhantomData,
         })
     }
@@ -403,28 +400,15 @@ where
     type Item = Result<D, DeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let RangeDeserializer {
-            column_indexes,
-            headers,
-            rows,
-            mut current_pos,
-            ..
-        } = self;
-
-        if let Some(row) = rows.next() {
-            current_pos.0 += 1;
-            let headers = headers.as_ref().map(|h| &**h);
-            let de = RowDeserializer::new(column_indexes, headers, row, current_pos);
-            Some(Deserialize::deserialize(de))
-        } else {
-            None
-        }
+        let row = self.rows.next()?;
+        self.current_pos.0 += 1;
+        let headers = self.headers.as_deref();
+        let de = RowDeserializer::new(&self.column_indexes, headers, row, self.current_pos);
+        Some(Deserialize::deserialize(de))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.end_pos.0 - self.current_pos.0) as usize;
-
-        (remaining, Some(remaining))
+        self.rows.size_hint()
     }
 }
 
@@ -856,5 +840,38 @@ mod tests {
             .unwrap(),
             Content::Foo
         );
+    }
+
+    #[test]
+    fn test_all_deserializer_rows() {
+        // Test that a deserialization error has the position of its own row, and
+        // that the number of remaining rows is exact.
+        use super::{Data, DeError, RangeDeserializerBuilder};
+        use crate::{CellErrorType, Range};
+
+        let mut range = Range::new((0, 0), (3, 0));
+        range.set_value((0, 0), Data::String("value".to_string()));
+        range.set_value((1, 0), Data::Int(1));
+        range.set_value((2, 0), Data::Error(CellErrorType::Div0));
+        range.set_value((3, 0), Data::Error(CellErrorType::NA));
+
+        let mut rows = RangeDeserializerBuilder::new()
+            .from_range::<_, (i64,)>(&range)
+            .unwrap();
+        assert_eq!(rows.size_hint(), (3, Some(3)));
+        assert_eq!(rows.next().unwrap().unwrap(), (1,));
+        for row in [3, 4] {
+            match rows.next() {
+                Some(Err(DeError::CellError { pos, .. })) => assert_eq!(pos, (row, 0)),
+                other => panic!("expected a cell error, got {other:?}"),
+            }
+        }
+        assert_eq!(rows.size_hint(), (0, Some(0)));
+
+        let header = range.range((0, 0), (0, 0));
+        let rows = RangeDeserializerBuilder::new()
+            .from_range::<_, (i64,)>(&header)
+            .unwrap();
+        assert_eq!(rows.size_hint(), (0, Some(0)));
     }
 }
